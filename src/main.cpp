@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
-#include <InfluxDbClient.h>
+#include <PubSubClient.h>
 #include <time.h>
 #include "secrets.h"   // copiar include/secrets.h.example -> include/secrets.h
 
@@ -24,7 +24,7 @@ const bool BUZZER_ENABLED = true;  // false = modo silencioso (o resto funciona 
 const unsigned long DEBOUNCE_MS     = 50;     // reed
 const unsigned long BTN_BOUNCE_MS   = 30;     // ignora ressaltos do botão
 const unsigned long BTN_MIN_GAP_MS  = 120;    // intervalo mínimo entre dois cliques
-const unsigned long FLUSH_RETRY_MS  = 15000;  // depois de falhar o envio, espera antes de tentar de novo
+const unsigned long MQTT_RETRY_MS   = 5000;   // intervalo entre tentativas de ligação ao broker
 const unsigned long BEEP_ON_MS      = 200;
 const unsigned long BEEP_OFF_MS     = 200;
 const unsigned long TELEMETRY_MS    = 30000;  // telemetria periódica a cada 30 s
@@ -54,7 +54,7 @@ struct Debounced {
 Debounced reed   = {PIN_REED, LOW, LOW, 0};
 
 // Botão por interrupção: o clique fica registado mesmo que o loop esteja
-// ocupado (ex.: a enviar para o InfluxDB), por isso nunca se perde.
+// ocupado (ex.: a ligar ao broker MQTT), por isso nunca se perde.
 volatile bool          btnPending     = false;
 volatile unsigned long btnLastPress   = 0;
 volatile unsigned long btnLastRelease = 0;
@@ -101,88 +101,103 @@ unsigned long alarmStart = 0;       // para calcular o tempo de resposta ao alar
 bool buzzerOn = false;
 unsigned long lastBeepToggle = 0;
 
-// ---------------- WiFi / InfluxDB ----------------
-InfluxDBClient influx(INFLUXDB_URL, INFLUXDB_ORG, INFLUXDB_BUCKET, INFLUXDB_TOKEN);
+// ---------------- WiFi / MQTT ----------------
+// Cada evento é publicado em  portao/<DEVICE_NAME>/<measurement>  com um JSON.
+// O Telegraf (docker) subscreve portao/+/+ e escreve no InfluxDB.
+WiFiClient   wifiClient;
+PubSubClient mqtt(wifiClient);
 
 bool wifiConnected = false;
 bool wifiEverConnected = false;
 unsigned long wifiReconnects = 0;
 unsigned long lastTelemetry = 0;
-unsigned long lastFlushFail = 0;
-bool          flushFailed   = false;
+unsigned long lastMqttAttempt = 0;
 
-// Acrescenta as tags comuns e guarda o ponto no buffer (NÃO envia aqui, para
-// não bloquear). O envio é feito em flushInflux(), no fim do loop.
-void sendPoint(Point &p) {
-  if (time(nullptr) < TIME_VALID_FROM) {
-    Serial.println("Influx: ainda sem hora NTP, ponto descartado");
+// Mantém a ligação ao broker. Se cair, tenta de novo a cada MQTT_RETRY_MS.
+// Não tenta ligar durante o alarme, para o buzzer não parar enquanto espera.
+void mqttUpdate() {
+  if (mqtt.connected()) {
+    mqtt.loop();
     return;
   }
-  p.addTag("dispositivo", DEVICE_NAME);
-  p.addTag("local", DEVICE_LOCAL);
-  p.setTime(WritePrecision::S);
-  influx.writePoint(p);   // só acumula (batch grande, sem flush automático)
+  if (!wifiConnected || state == ALARM) return;
+  if (millis() - lastMqttAttempt < MQTT_RETRY_MS) return;
+  lastMqttAttempt = millis();
+
+  Serial.print("MQTT: a ligar a " MQTT_HOST "... ");
+  if (mqtt.connect(DEVICE_NAME)) {
+    Serial.println("ligado");
+  } else {
+    Serial.print("falhou, rc=");
+    Serial.println(mqtt.state());
+  }
 }
 
-// Envia o que estiver no buffer num único pedido HTTP.
-// Não envia durante o alarme (para o buzzer/botão não pararem) e, se falhar,
-// espera FLUSH_RETRY_MS antes de tentar outra vez.
-void flushInflux() {
-  if (influx.isBufferEmpty()) return;
-  if (state == ALARM) return;
-  if (!wifiConnected) return;
-  if (flushFailed && millis() - lastFlushFail < FLUSH_RETRY_MS) return;
+// Publica um evento. `fields` são os campos JSON já formatados (sem chavetas).
+// Sem ligação ao broker o evento é descartado (a telemetria repõe o estado).
+void publish(const char *measurement, const char *fields) {
+  if (!mqtt.connected()) {
+    Serial.print("MQTT: sem ligacao, descartado: ");
+    Serial.println(measurement);
+    return;
+  }
 
-  if (influx.flushBuffer()) {
-    flushFailed = false;
+  char topic[64];
+  snprintf(topic, sizeof(topic), "portao/%s/%s", DEVICE_NAME, measurement);
+
+  // "time" só vai se o NTP já sincronizou; senão o Telegraf usa a hora de chegada
+  char payload[256];
+  time_t now = time(nullptr);
+  if (now >= TIME_VALID_FROM) {
+    snprintf(payload, sizeof(payload), "{\"local\":\"%s\",%s,\"time\":%lu}",
+             DEVICE_LOCAL, fields, (unsigned long)now);
   } else {
-    flushFailed = true;
-    lastFlushFail = millis();
-    Serial.print("Influx erro: ");
-    Serial.println(influx.getLastErrorMessage());
+    snprintf(payload, sizeof(payload), "{\"local\":\"%s\",%s}", DEVICE_LOCAL, fields);
+  }
+
+  if (!mqtt.publish(topic, payload)) {
+    Serial.println("MQTT: erro ao publicar");
   }
 }
 
 // Evento: portão abriu/fechou. duracao_s = quanto tempo esteve no estado anterior
 // (num evento aberto=0, é quanto tempo o portão esteve aberto).
 void sendGateEvent(unsigned long prevDurationMs) {
-  Point p("portao");
-  p.addField("aberto", gateOpen ? 1 : 0);
-  p.addField("duracao_s", prevDurationMs / 1000.0, 1);
-  sendPoint(p);
+  char f[96];
+  snprintf(f, sizeof(f), "\"aberto\":%d,\"duracao_s\":%.1f",
+           gateOpen ? 1 : 0, prevDurationMs / 1000.0);
+  publish("portao", f);
 }
 
 // Evento: mudança de estado do alarme
 void sendAlarmEvent() {
-  Point p("alarme");
-  p.addField("estado", STATE_NAMES[state]);
-  p.addField("estado_num", (int)state);
-  p.addField("luz", state == HOME ? 1 : 0);
-  sendPoint(p);
+  char f[96];
+  snprintf(f, sizeof(f), "\"estado\":\"%s\",\"estado_num\":%d,\"luz\":%d",
+           STATE_NAMES[state], (int)state, state == HOME ? 1 : 0);
+  publish("alarme", f);
 }
 
 // Evento: clique no botão. Se silenciou um alarme, inclui o tempo de resposta.
 void sendButtonEvent(State stateBefore, unsigned long responseMs) {
-  Point p("botao");
-  p.addField("clique", 1);
-  p.addField("estado_alarme", STATE_NAMES[stateBefore]);
+  char f[128];
   if (stateBefore == ALARM) {
-    p.addField("tempo_resposta_s", responseMs / 1000.0, 1);
+    snprintf(f, sizeof(f), "\"clique\":1,\"estado_alarme\":\"%s\",\"tempo_resposta_s\":%.1f",
+             STATE_NAMES[stateBefore], responseMs / 1000.0);
+  } else {
+    snprintf(f, sizeof(f), "\"clique\":1,\"estado_alarme\":\"%s\"", STATE_NAMES[stateBefore]);
   }
-  sendPoint(p);
+  publish("botao", f);
 }
 
 // Telemetria periódica: estado atual + saúde do dispositivo
 void sendTelemetry() {
-  Point p("telemetria");
-  p.addField("aberto", gateOpen ? 1 : 0);
-  p.addField("estado_num", (int)state);
-  p.addField("luz", state == HOME ? 1 : 0);
-  p.addField("rssi", WiFi.RSSI());
-  p.addField("uptime_s", millis() / 1000);
-  p.addField("heap", ESP.getFreeHeap());
-  p.addField("wifi_reconexoes", wifiReconnects);
-  sendPoint(p);
+  char f[192];
+  snprintf(f, sizeof(f),
+           "\"aberto\":%d,\"estado_num\":%d,\"luz\":%d,\"rssi\":%d,"
+           "\"uptime_s\":%lu,\"heap\":%lu,\"wifi_reconexoes\":%lu",
+           gateOpen ? 1 : 0, (int)state, state == HOME ? 1 : 0, (int)WiFi.RSSI(),
+           millis() / 1000, (unsigned long)ESP.getFreeHeap(), wifiReconnects);
+  publish("telemetria", f);
 }
 
 // Deteta ligações/quedas do WiFi (o ESP8266 reconecta-se sozinho)
@@ -278,14 +293,10 @@ void setup() {
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   configTime(0, 0, "pool.ntp.org", "time.google.com");  // hora em UTC (o Grafana converte)
 
-  // Os pontos acumulam no buffer e são enviados juntos por flushInflux().
-  // flushInterval(0) = a biblioteca nunca envia sozinha a meio do loop.
-  influx.setWriteOptions(WriteOptions()
-                           .writePrecision(WritePrecision::S)
-                           .batchSize(30)
-                           .bufferSize(60)
-                           .flushInterval(0));
-  influx.setHTTPOptions(HTTPOptions().httpReadTimeout(2000));
+  // MQTT: a ligação é feita (e refeita) em mqttUpdate(), dentro do loop
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setBufferSize(512);   // a telemetria passa os 256 bytes por omissão
+  mqtt.setSocketTimeout(3);  // não ficar 15 s parado se o broker não responder
 
   // Estado inicial das leituras
   reed.stable = reed.lastRead = digitalRead(PIN_REED);
@@ -297,7 +308,8 @@ void setup() {
 }
 
 void loop() {
-  wifiUpdate(); 
+  wifiUpdate();
+  mqttUpdate();
 
   bool magnetNear = (readDebounced(reed) == REED_ACTIVE);
   bool open       = !magnetNear;
@@ -351,7 +363,4 @@ void loop() {
     lastTelemetry = millis();
     sendTelemetry();
   }
-
-  // Envio para o InfluxDB só no fim, depois de LEDs/buzzer/luz já atualizados
-  flushInflux();
 }

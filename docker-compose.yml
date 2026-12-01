@@ -3,7 +3,7 @@
 # As variáveis ${...} vêm do ficheiro .env
 
 services:
-  # Base de dados de séries temporais. O ESP escreve aqui diretamente (porta 8086)
+  # Base de dados de séries temporais. Quem escreve aqui é o Telegraf (vindo do MQTT)
   influxdb:
     image: influxdb:2.7
     container_name: influxdb
@@ -44,7 +44,7 @@ services:
     depends_on:
       - influxdb
 
-  # Broker MQTT (porta 1883). Para quando o ESP passar a publicar por MQTT
+  # Broker MQTT (porta 1883). O ESP publica aqui os eventos em portao/<dispositivo>/<measurement>
   mosquitto:
     image: eclipse-mosquitto:2.0
     container_name: mosquitto
